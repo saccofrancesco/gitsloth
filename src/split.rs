@@ -1,5 +1,6 @@
 //! Plan whole-file commits and build them from a snapshot of the staged tree.
 use super::{CONVENTIONAL_COMMIT_RULES, review, run_git_output};
+use crate::secrets;
 use serde_json::{Value, json};
 use std::{path::Path, process::Command};
 
@@ -76,10 +77,10 @@ fn snippets(files: &[Change]) -> Result<Vec<Value>, String> {
                 "--",
             ])
             .args(&file.paths))?;
-        let diff = String::from_utf8_lossy(&raw);
+        let diff = secrets::redact(&String::from_utf8_lossy(&raw));
         let end = diff.floor_char_boundary(budget);
         data.push(json!({
-            "id": i+1, "paths": file.paths, "status": file.status,
+            "id": i+1, "paths": file.paths.iter().map(|p|secrets::redact(p)).collect::<Vec<_>>(), "status": file.status,
             "diff": &diff[..end], "truncated": end < diff.len()
         }));
     }
@@ -131,6 +132,7 @@ fn parse_plan(response: &str, count: usize) -> Result<Vec<Group>, String> {
             seen[n] = true;
             files.push(n);
         }
+        secrets::check_message(message)?;
         groups.push(Group {
             message: message.into(),
             files,
@@ -154,9 +156,12 @@ fn head() -> Result<Option<String>, String> {
     }
 }
 
-pub fn run(mut generate: impl FnMut(&str) -> Result<String, String>) -> Result<(), String> {
+pub fn run(
+    mut generate: impl FnMut(&str) -> Result<String, String>,
+    tree: &str,
+) -> Result<(), String> {
     let mut parent = head()?;
-    let tree = run_git_output(&["write-tree"])?;
+
     let files = changes()?;
     if files.is_empty() {
         println!("No changes to commit");
@@ -173,7 +178,7 @@ pub fn run(mut generate: impl FnMut(&str) -> Result<String, String>) -> Result<(
                 let paths = file
                     .paths
                     .iter()
-                    .map(|p| format!("{p:?}"))
+                    .map(|p| format!("{:?}", secrets::redact(p)))
                     .collect::<Vec<_>>()
                     .join(" -> ");
                 preview.push_str(&format!("\n   {} {}", file.status, paths));
@@ -232,7 +237,7 @@ pub fn run(mut generate: impl FnMut(&str) -> Result<String, String>) -> Result<(
                 "restore",
                 "--staged",
                 "--source",
-                &tree,
+                tree,
                 "--",
             ])
             .args(paths))?;
