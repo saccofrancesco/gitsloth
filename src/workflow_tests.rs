@@ -92,16 +92,26 @@ fn child_cli() {
     }
     let mut args = vec!["gitsloth".to_string()];
     args.extend(serde_json::from_str::<Vec<String>>(&env::var("TEST_ARGS").unwrap()).unwrap());
+    let response = env::var("TEST_RESPONSE").unwrap();
+    let mut replies = response.split('\x1e');
+    let initial = replies.next().unwrap();
+    let mut first_split = args.iter().any(|a| a == "--split" || a == "-s");
     let code = run(
         &args,
         |ctx, count| {
             fs::write(".git/test-diff", &ctx.diff).unwrap();
             fs::write(".git/test-branch", &ctx.branch).unwrap();
-            parse_commit_messages(&env::var("TEST_RESPONSE").unwrap(), count)
+            parse_commit_messages(initial, count)
         },
         |prompt| {
             fs::write(".git/test-prompt", prompt).unwrap();
-            Ok(env::var("TEST_RESPONSE").unwrap())
+            if std::mem::take(&mut first_split) {
+                return Ok(initial.to_owned());
+            }
+            Ok(replies
+                .next()
+                .expect("unexpected revision request")
+                .to_owned())
         },
     );
     println!("workflow complete");
@@ -160,7 +170,7 @@ fn large_unicode_diff_is_truncated_without_opening_picker() {
 fn choosing_second_alternative_commits_it() {
     let repo = Repo::new();
     repo.write("new", "hello");
-    let out = repo.run(&["-a", "--generate=2"], "2\n", TWO, 0);
+    let out = repo.run(&["-a", "--generate=2"], "2\ny\n", TWO, 0);
     assert!(out.contains("Select ("));
     assert_eq!(repo.git(&["log", "-1", "--format=%s"]), "fix: second");
 }
@@ -225,6 +235,11 @@ fn clipboard_mode_copies_without_committing_and_reports_errors() {
     assert_eq!(
         fs::read_to_string(repo.0.path().join(".git/test-clipboard")).unwrap(),
         "feat: first"
+    );
+    repo.run(&["-c"], "e\nfix: copied draft\ny\n", TWO, 0);
+    assert_eq!(
+        fs::read_to_string(repo.0.path().join(".git/test-clipboard")).unwrap(),
+        "fix: copied draft"
     );
     fs::write(stub, "#!/bin/sh\ncat >/dev/null\nexit 1\n").unwrap();
     assert!(
@@ -369,4 +384,83 @@ fn split_accepts_one_task_and_skips_empty_index() {
     repo.run(&["-s", "-a"], "yes\n", plan, 0);
     assert_eq!(repo.git(&["log", "--format=%s"]), "feat: add greeting");
     assert!(repo.git(&["status", "--short"]).is_empty());
+}
+
+#[test]
+fn review_revises_selected_message_and_commits_only_final_draft() {
+    let repo = Repo::new();
+    repo.write("app", "hello");
+    let replies = [
+        TWO,
+        r#"["feat: greet the user","ignored"]"#,
+        r#"["feat: greet"]"#,
+        r#"["feat: greet\n\nShow a greeting on launch."]"#,
+    ]
+    .join("\x1e");
+    let out = repo.run(
+        &["-a", "-g", "2"],
+        "2\nr\ns\nd\ne\nfeat: welcome users\ny\n",
+        &replies,
+        0,
+    );
+    assert_eq!(out.matches("Select (").count(), 1);
+    assert_eq!(out.matches("Confirm?").count(), 5);
+    assert!(!out.contains("ignored"));
+    assert_eq!(
+        repo.git(&["log", "--format=%B"]),
+        "feat: welcome users\n\nShow a greeting on launch."
+    );
+    let prompt = fs::read_to_string(repo.0.path().join(".git/test-prompt")).unwrap();
+    assert!(
+        prompt.contains("Add useful detail")
+            && prompt.contains("Current draft:\nfeat: greet")
+            && prompt.contains("+hello")
+    );
+}
+
+#[test]
+fn review_keeps_draft_after_blank_edit_or_invalid_revision() {
+    let repo = Repo::new();
+    repo.write("file", "data");
+    let out = repo.run(
+        &["-a"],
+        "e\nfix: manual edit\ne\n\ns\ny\n",
+        &format!("{TWO}\x1e[]"),
+        0,
+    );
+    assert_eq!(out.matches("fix: manual edit").count(), 4);
+    assert_eq!(repo.git(&["log", "-1", "--format=%s"]), "fix: manual edit");
+    let prompt = fs::read_to_string(repo.0.path().join(".git/test-prompt")).unwrap();
+    assert!(prompt.contains("Make the message shorter") && prompt.contains("fix: manual edit"));
+}
+
+#[test]
+fn revision_never_implicitly_approves_a_commit() {
+    let repo = Repo::new();
+    repo.write("file", "data");
+    for input in ["r\nn\n", "r\n", "e\n", "e\nfix: manual\nn\n"] {
+        repo.run(&["-a"], input, &format!("{TWO}\x1e{TWO}"), 0);
+        assert!(repo.git(&["branch", "--list"]).is_empty());
+    }
+    let prompt = fs::read_to_string(repo.0.path().join(".git/test-prompt")).unwrap();
+    assert!(prompt.contains("different suggestion"));
+    repo.run(&["-g", "2", "-y"], "2\n", TWO, 0);
+    assert_eq!(repo.git(&["log", "--format=%s"]), "fix: second");
+}
+
+#[test]
+fn split_review_scopes_revisions_to_one_group_and_requires_plan_approval() {
+    let repo = split_repo();
+    let replies = format!("{PLAN}\x1e[\"fix(db): handle nulls\"]");
+    repo.run(&["-s"], "2\ns\ny\nn\n", &replies, 0);
+    assert!(repo.git(&["branch", "--list"]).is_empty());
+    repo.run(&["-s"], "2\ns\ny\ny\n", &replies, 0);
+    let prompt = fs::read_to_string(repo.0.path().join(".git/test-prompt")).unwrap();
+    assert!(
+        prompt.contains("+database") && !prompt.contains("+guide") && !prompt.contains("+staged")
+    );
+    assert_eq!(
+        repo.git(&["log", "--reverse", "--format=%s"]),
+        "feat(login): refresh page\nfix(db): handle nulls\ndocs: update guide"
+    );
 }
