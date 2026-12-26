@@ -49,7 +49,7 @@ gitsloth reads your staged Git diff (plus branch name and status), asks your sel
 - Git context: branch, short status, staged diff
 - Optional stage-all flow (`-a`)
 - Optional clipboard flow (`-c`)
-- Optional confirmation bypass for single message (`-y`)
+- Interactive editing and AI revisions before committing or copying (`-y` skips review)
 - Minimal dependency strategy (Rust stdlib + only HTTP/JSON crates)
 
 ---
@@ -148,12 +148,34 @@ If its key is missing, generation stops without trying another provider.
 # Copy selected message to clipboard instead of committing
 ./target/release/gitsloth -c
 
-# Skip confirmation when generating a single message
+# Skip message review
 ./target/release/gitsloth -y
 
 # Print installed version
 ./target/release/gitsloth -v
 ```
+
+### Review a message
+
+After generation or selection with `-g`, choose an action. Repeat as needed.
+
+| Key | Action |
+| --- | --- |
+| `y` | Commit the draft, or copy it with `-c` |
+| `e` | Edit locally |
+| `r` | Request another suggestion |
+| `s` | Shorten the current message |
+| `d` | Add detail in the commit body |
+| `n` or Enter | Cancel |
+
+On interactive macOS and Linux terminals, `e` opens the full draft in your Git
+editor. Save and close to return to review. On Windows, with piped input, or
+if the editor fails, enter a replacement subject and keep the existing body.
+An empty edit keeps the draft.
+
+Each AI revision sends the current draft, including manual edits, and change
+context to your configured provider. A failed request keeps the previous draft.
+Use `-y` to skip review. With multiple alternatives you still select one.
 
 ### Smart commit splitting
 
@@ -170,8 +192,12 @@ Proposed commits (3)
    M "src/database.ts"
 3. docs: update the setup guide
    M "README.md"
-Create the commits shown above? (y/n):
+Create the commits shown above? [y] create  [number] revise  [n] cancel
 ```
+
+Enter a commit number to review its message using only that group's changes.
+Press `y` to keep the revision or `n` to discard it and return to the plan.
+Approve the full plan with `y` to create the commits.
 
 Each staged file belongs to one commit. Detected renames stay together. For
 unrelated edits within one file, use `git add -p` to stage the intended hunks
@@ -198,7 +224,7 @@ one commit when all changes belong together.
 | `--generate`  | `-g`      | Number of commit messages to generate           |
 | `--all`       | `-a`      | Stage all changes before generating             |
 | `--clipboard` | `-c`      | Copy the selected message instead of committing |
-| `--yes`       | `-y`      | Skip confirmation prompt for single message     |
+| `--yes`       | `-y`      | Skip review after generating or selecting a message     |
 | `--version`   | `-v`      | Print gitsloth version                          |
 
 ---
