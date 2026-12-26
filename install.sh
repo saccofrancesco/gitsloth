@@ -203,6 +203,7 @@ main() {
 
   ensure_path
   say "Installed ${BINARY_NAME} to ${INSTALL_DIR}/${BINARY_NAME}"
+  say "Choose an AI provider with: ${BINARY_NAME} setup"
   say "Verify with: ${BINARY_NAME} -h"
 }
 
