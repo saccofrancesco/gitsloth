@@ -1,4 +1,5 @@
 mod provider;
+mod review;
 mod split;
 use std::env;
 use std::fs;
@@ -102,7 +103,7 @@ fn main() {
 fn run(
     args: &[String],
     generate: impl FnOnce(&GitContext, usize) -> Result<Vec<String>, String>,
-    plan: impl FnOnce(&str) -> Result<String, String>,
+    request: impl FnMut(&str) -> Result<String, String>,
 ) -> i32 {
     let program = args.first().map_or("gitsloth", String::as_str);
 
@@ -153,7 +154,7 @@ fn run(
     }
 
     if options.split {
-        return match split::run(plan) {
+        return match split::run(request) {
             Ok(()) => 0,
             Err(err) => {
                 eprintln!("Commit split stopped: {err}");
@@ -188,10 +189,20 @@ fn run(
         return 0;
     };
 
-    if messages.len() == 1 && !options.yes && !ask_for_confirmation(&message) {
-        println!("Operation aborted");
-        return 0;
-    }
+    let message = if options.yes {
+        message
+    } else {
+        let action = if options.clipboard { "copy" } else { "commit" };
+        let context = format!(
+            "Branch: {}\nStatus: {}\nDiff: {}",
+            ctx.branch, ctx.status, ctx.diff
+        );
+        let Some(approved) = review::review(message, action, &context, request) else {
+            println!("Operation aborted");
+            return 0;
+        };
+        approved
+    };
 
     if options.clipboard {
         if let Err(err) = copy_to_clipboard(&message) {
@@ -363,7 +374,7 @@ fn print_usage(program: &str, out: &mut dyn Write) {
     );
     let _ = writeln!(out, "  -y\tshorthand for --yes");
     let _ = writeln!(out, "  -yes");
-    let _ = writeln!(out, "    \tskip confirmation prompt");
+    let _ = writeln!(out, "    \tskip message review");
     let _ = writeln!(out, "  -v\tshorthand for --version");
     let _ = writeln!(out, "  -version");
     let _ = writeln!(out, "    \tprint version");
@@ -574,23 +585,6 @@ fn select_message(messages: &[String]) -> Option<String> {
     } else {
         Some(messages[choice - 1].clone())
     }
-}
-
-fn ask_for_confirmation(message: &str) -> bool {
-    println!("Proposed message:\n {message}");
-    confirm("Confirm?")
-}
-
-fn confirm(question: &str) -> bool {
-    print!("{question} (y/n): ");
-    let _ = io::stdout().flush();
-
-    let mut input = String::new();
-    if io::stdin().read_line(&mut input).is_err() {
-        return false;
-    }
-
-    matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 fn create_commit(message: &str) -> Result<(), String> {
