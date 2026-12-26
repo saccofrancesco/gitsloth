@@ -1,11 +1,11 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
 use std::thread;
 use std::time::Duration;
@@ -471,7 +471,7 @@ fn generate_commit_messages(ctx: &GitContext, count: usize) -> Result<Vec<String
     let spinner = Spinner::start("Generating commit messages...");
 
     let prompt = format!(
-        "\n{}\n\nBranch:\n{}\n\nStatus:\n{}\n\nDiff:\n{}\n\nGenerate {} commit messages as JSON array of strings.",
+        "\n{}\n\nBranch:\n{}\n\nStatus:\n{}\n\nDiff:\n{}\n\nReturn exactly {} alternative commit message(s) as a JSON array of strings. Each must summarize the entire staged diff as one commit.",
         CONVENTIONAL_COMMIT_RULES, ctx.branch, ctx.status, ctx.diff, count
     );
 
@@ -506,10 +506,20 @@ fn generate_commit_messages(ctx: &GitContext, count: usize) -> Result<Vec<String
         .and_then(Value::as_str)
         .ok_or_else(|| "missing choices[0].message.content in OpenAI response".to_string())?;
 
+    parse_commit_messages(content, count)
+}
+
+fn parse_commit_messages(content: &str, count: usize) -> Result<Vec<String>, String> {
     let cleaned = content.trim().replace("```json", "").replace("```", "");
 
-    let messages: Vec<String> = serde_json::from_str(&cleaned).map_err(|err| err.to_string())?;
+    let mut messages: Vec<String> =
+        serde_json::from_str(&cleaned).map_err(|err| err.to_string())?;
 
+    // Extra suggestions must never activate the picker in single-message mode.
+    messages.truncate(count);
+    if messages.is_empty() {
+        return Err("OpenAI returned no commit messages".to_string());
+    }
     Ok(messages)
 }
 
@@ -565,5 +575,39 @@ fn create_commit(message: &str) -> Result<(), String> {
         combined.push_str(&String::from_utf8_lossy(&out.stdout));
         combined.push_str(&String::from_utf8_lossy(&out.stderr));
         Err(format!("commit failed: {combined}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_suggestions_respect_generate_flag() {
+        let response = r#"["fix: first", "fix: second", "fix: third"]"#;
+        for args in [
+            vec![],
+            vec!["-g", "1"],
+            vec!["--generate", "1"],
+            vec!["-g", "2"],
+            vec!["--generate", "2"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(String::from).collect();
+            let ParseOutcome::Continue(options) = parse_flags(&args, "gitsloth") else {
+                panic!("unexpected exit for {args:?}");
+            };
+            let messages = parse_commit_messages(response, options.generate as usize).unwrap();
+            if args.last().is_some_and(|arg| arg == "2") {
+                assert_eq!(messages, ["fix: first", "fix: second"]);
+            } else {
+                assert_eq!(messages, ["fix: first"]);
+                assert_eq!(select_message(&messages).as_deref(), Some("fix: first"));
+            }
+        }
+    }
+
+    #[test]
+    fn empty_response_cannot_open_picker() {
+        assert!(parse_commit_messages("[]", 1).is_err());
     }
 }
