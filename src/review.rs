@@ -70,6 +70,10 @@ pub fn review(
             "" | "n" | "no" | "q" | "cancel" => return None,
             "e" | "edit" => {
                 let replacement = edit(&draft)?;
+                if let Err(err) = crate::secrets::check_message(&replacement) {
+                    eprintln!("{err} Keeping current draft.");
+                    continue;
+                }
                 if !replacement.is_empty() {
                     draft = replacement;
                 }
