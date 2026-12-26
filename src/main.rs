@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+mod provider;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -90,12 +90,27 @@ const APP_NAME: &str = env!("CARGO_PKG_NAME");
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() {
-    std::process::exit(run());
+    std::process::exit(run(
+        &env::args().collect::<Vec<_>>(),
+        generate_commit_messages,
+    ));
 }
 
-fn run() -> i32 {
-    let args: Vec<String> = env::args().collect();
+fn run(
+    args: &[String],
+    generate: impl FnOnce(&GitContext, usize) -> Result<Vec<String>, String>,
+) -> i32 {
     let program = args.first().map_or("gitsloth", String::as_str);
+
+    if matches!(args.get(1).map(String::as_str), Some("setup" | "provider")) {
+        return match provider::configure(&args[1..]) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("{err}");
+                1
+            }
+        };
+    }
 
     let options = match parse_flags(&args[1..], program) {
         ParseOutcome::Continue(options) => options,
@@ -112,11 +127,11 @@ fn run() -> i32 {
         return 1;
     }
 
-    if options.all {
-        if let Err(err) = stage_all_changes() {
-            println!("Failed to stage changes: {err}");
-            return 1;
-        }
+    if options.all
+        && let Err(err) = stage_all_changes()
+    {
+        println!("Failed to stage changes: {err}");
+        return 1;
     }
 
     let ctx = match build_git_context() {
@@ -132,7 +147,7 @@ fn run() -> i32 {
         return 0;
     }
 
-    let messages = match generate_commit_messages(&ctx, options.generate as usize) {
+    let messages = match generate(&ctx, options.generate as usize) {
         Ok(messages) => messages,
         Err(err) => {
             println!("Failed to generate commit messages: {err}");
@@ -145,7 +160,7 @@ fn run() -> i32 {
         return 0;
     };
 
-    if options.generate == 1 && !options.yes && !ask_for_confirmation(&message) {
+    if messages.len() == 1 && !options.yes && !ask_for_confirmation(&message) {
         println!("Operation aborted");
         return 0;
     }
@@ -195,7 +210,8 @@ fn parse_flags(args: &[String], program: &str) -> ParseOutcome {
         }
 
         if !arg.starts_with('-') || arg == "-" {
-            break;
+            eprintln!("Unexpected argument: {arg}. Run gitsloth --help for usage.");
+            return ParseOutcome::Exit(2);
         }
 
         let trimmed = if let Some(rest) = arg.strip_prefix("--") {
@@ -294,6 +310,10 @@ fn parse_go_bool(input: &str) -> Result<bool, &'static str> {
 
 fn print_usage(program: &str, out: &mut dyn Write) {
     let _ = writeln!(out, "Usage of {program}:");
+    let _ = writeln!(
+        out,
+        "  {program} setup\tchoose an AI provider\n  {program} provider [name]\tshow or change the saved provider"
+    );
     let _ = writeln!(out, "  -a\tshorthand for --all");
     let _ = writeln!(out, "  -all");
     let _ = writeln!(out, "    \tstage all changes before committing");
@@ -428,7 +448,8 @@ fn run_git_output(args: &[&str]) -> Result<String, String> {
 }
 
 fn get_branch_name() -> Result<String, String> {
-    run_git_output(&["rev-parse", "--abbrev-ref", "HEAD"])
+    run_git_output(&["symbolic-ref", "--short", "HEAD"])
+        .or_else(|_| run_git_output(&["rev-parse", "--abbrev-ref", "HEAD"]))
 }
 
 fn get_short_git_status() -> Result<String, String> {
@@ -447,7 +468,7 @@ fn get_truncated_diff(max: usize) -> Result<String, String> {
 
     let mut diff = String::from_utf8_lossy(&out.stdout).to_string();
     if diff.len() > max {
-        diff.truncate(max);
+        diff.truncate(diff.floor_char_boundary(max));
         diff.push_str("\n... (truncated)");
     }
     Ok(diff)
@@ -466,47 +487,16 @@ fn build_git_context() -> Result<GitContext, String> {
 }
 
 fn generate_commit_messages(ctx: &GitContext, count: usize) -> Result<Vec<String>, String> {
-    let key = env::var("OPENAI_API_KEY").map_err(|_| "OPENAI_API_KEY not set".to_string())?;
-
-    let spinner = Spinner::start("Generating commit messages...");
-
+    let provider = provider::current()?;
     let prompt = format!(
         "\n{}\n\nBranch:\n{}\n\nStatus:\n{}\n\nDiff:\n{}\n\nReturn exactly {} alternative commit message(s) as a JSON array of strings. Each must summarize the entire staged diff as one commit.",
         CONVENTIONAL_COMMIT_RULES, ctx.branch, ctx.status, ctx.diff, count
     );
 
-    let request_body = json!({
-        "model": "gpt-6-luna",
-        "reasoning_effort": "low",
-        "messages": [
-            {
-                "role": "user",
-                "content": prompt,
-            }
-        ],
-    });
-
-    let response = ureq::post("https://api.openai.com/v1/chat/completions")
-        .set("Authorization", &format!("Bearer {key}"))
-        .set("Content-Type", "application/json")
-        .send_string(&request_body.to_string());
-
+    let spinner = Spinner::start("Generating commit messages...");
+    let result = provider.generate(&prompt);
     spinner.stop();
-
-    let response = response.map_err(|err| err.to_string())?;
-    let content = response.into_string().map_err(|err| err.to_string())?;
-    let parsed: Value = serde_json::from_str(&content).map_err(|err| err.to_string())?;
-
-    let content = parsed
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|choices| choices.first())
-        .and_then(|first| first.get("message"))
-        .and_then(|message| message.get("content"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing choices[0].message.content in OpenAI response".to_string())?;
-
-    parse_commit_messages(content, count)
+    parse_commit_messages(&result?, count)
 }
 
 fn parse_commit_messages(content: &str, count: usize) -> Result<Vec<String>, String> {
@@ -517,8 +507,8 @@ fn parse_commit_messages(content: &str, count: usize) -> Result<Vec<String>, Str
 
     // Extra suggestions must never activate the picker in single-message mode.
     messages.truncate(count);
-    if messages.is_empty() {
-        return Err("OpenAI returned no commit messages".to_string());
+    if messages.is_empty() || messages.iter().any(|m| m.trim().is_empty()) {
+        return Err("Provider returned missing or blank commit messages".to_string());
     }
     Ok(messages)
 }
@@ -611,3 +601,6 @@ mod tests {
         assert!(parse_commit_messages("[]", 1).is_err());
     }
 }
+
+#[cfg(test)]
+mod workflow_tests;
