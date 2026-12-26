@@ -23,6 +23,10 @@ impl Repo {
             .env("GIT_CONFIG_GLOBAL", self.0.path().join(".git/no-global"))
             .env("GIT_CONFIG_COUNT", "0");
         for key in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "GROQ_API_KEY",
             "GIT_DIR",
             "GIT_WORK_TREE",
             "GIT_INDEX_FILE",
@@ -47,6 +51,16 @@ impl Repo {
     }
 
     fn run(&self, args: &[&str], input: &str, response: &str, code: i32) -> String {
+        self.run_captured(args, input, response, code).0
+    }
+
+    fn run_captured(
+        &self,
+        args: &[&str],
+        input: &str,
+        response: &str,
+        code: i32,
+    ) -> (String, String) {
         let mut child = self
             .command(env::current_exe().unwrap())
             .env(
@@ -80,7 +94,7 @@ impl Repo {
         assert_eq!(out.status.code(), Some(code), "{out:?}");
         let stdout = String::from_utf8(out.stdout).unwrap();
         assert!(stdout.contains("workflow complete"), "{stdout}");
-        stdout
+        (stdout, String::from_utf8(out.stderr).unwrap())
     }
 }
 
@@ -463,4 +477,106 @@ fn split_review_scopes_revisions_to_one_group_and_requires_plan_approval() {
         repo.git(&["log", "--reverse", "--format=%s"]),
         "feat(login): refresh page\nfix(db): handle nulls\ndocs: update guide"
     );
+}
+
+fn fake_key() -> String {
+    format!("sk-proj-{}", "xyz123".repeat(6))
+}
+
+#[test]
+fn secrets_block_every_mode_without_calling_provider_or_printing_values() {
+    let repo = Repo::new();
+    let key = fake_key();
+    repo.write(
+        "config",
+        &format!("{}\nOPENAI_API_KEY={key}", "a".repeat(40000)),
+    );
+    for args in [
+        &["-a", "-y"][..],
+        &["--split"],
+        &["--check-secrets"],
+        &["-c"],
+        &["-g", "2"],
+        &[],
+    ] {
+        let (out, err) = repo.run_captured(args, "y\n", TWO, 1);
+        assert!(err.contains("config") && err.contains("[REDACTED]"));
+        assert!(!err.contains(&key) && !out.contains(&key));
+        assert!(!repo.0.path().join(".git/test-diff").exists());
+        assert!(!repo.0.path().join(".git/test-prompt").exists());
+    }
+    assert!(repo.git(&["branch", "--list"]).is_empty());
+    assert!(repo.git(&["show", ":config"]).contains(&key));
+}
+
+#[test]
+fn local_scan_checks_staged_blob_even_when_git_hides_diff() {
+    let repo = Repo::new();
+    repo.write(".gitattributes", "config -diff\n");
+    repo.write("config", &format!("binary\0{}", fake_key()));
+    repo.git(&["add", "-A"]);
+    repo.write("config", "safe");
+    repo.run(&["--check-secrets"], "", "", 1);
+    repo.git(&["add", "config"]);
+    repo.write("config", &fake_key());
+    repo.run(&["--check-secrets"], "", "", 0);
+    assert!(!repo.0.path().join(".git/test-diff").exists());
+}
+
+#[test]
+fn removing_a_secret_redacts_old_lines_in_normal_and_split_prompts() {
+    let repo = Repo::new();
+    let key = fake_key();
+    repo.write("config", &key);
+    repo.git(&["add", "config"]);
+    repo.git(&["commit", "-m", "fixture"]);
+    repo.write("config", "read from environment");
+    repo.run(&["-a"], "n\n", TWO, 0);
+    repo.run(
+        &["-s"],
+        "n\n",
+        r#"[{"message":"fix: remove credential","files":[1]}]"#,
+        0,
+    );
+    for file in [".git/test-diff", ".git/test-prompt"] {
+        let text = fs::read_to_string(repo.0.path().join(file)).unwrap();
+        assert!(!text.contains(&key));
+        assert!(text.contains("[REDACTED]"));
+    }
+}
+
+#[test]
+fn secrets_in_generated_and_edited_messages_do_not_reach_history_or_revisions() {
+    let repo = Repo::new();
+    let key = fake_key();
+    repo.write("file", "safe");
+    let response = serde_json::json!([format!("fix: {key}")]).to_string();
+    let (out, err) = repo.run_captured(&["-a", "-y"], "", &response, 1);
+    assert!(!out.contains(&key) && !err.contains(&key));
+    let (out, err) = repo.run_captured(
+        &[],
+        &format!("e\nfix: {key}\nr\nn\n"),
+        &format!("{TWO}\x1e{TWO}"),
+        0,
+    );
+    assert!(!out.contains(&key) && !err.contains(&key));
+    let prompt = fs::read_to_string(repo.0.path().join(".git/test-prompt")).unwrap();
+    assert!(!prompt.contains(&key));
+    assert!(repo.git(&["branch", "--list"]).is_empty());
+}
+
+#[test]
+fn branch_and_untracked_paths_are_masked_in_context() {
+    let repo = Repo::new();
+    let key = fake_key();
+    repo.git(&["symbolic-ref", "HEAD", &format!("refs/heads/feature/{key}")]);
+    repo.write("app", "hello");
+    repo.git(&["add", "app"]);
+    repo.write(&key, "untracked");
+    repo.run(&[], "r\nn\n", &format!("{TWO}\x1e{TWO}"), 0);
+    for name in [".git/test-prompt", ".git/test-branch"] {
+        let text = fs::read_to_string(repo.0.path().join(name)).unwrap();
+        assert!(!text.contains(&key));
+        assert!(text.contains("[REDACTED]"));
+    }
 }
