@@ -1,5 +1,6 @@
 mod provider;
 mod review;
+mod secrets;
 mod split;
 use std::env;
 use std::fs;
@@ -117,6 +118,19 @@ fn run(
         };
     }
 
+    if args.len() == 2 && args[1] == "--check-secrets" {
+        return match secrets::scan() {
+            Ok(_) => {
+                println!("No recognized secrets in staged changes.");
+                0
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                1
+            }
+        };
+    }
+
     let options = match parse_flags(&args[1..], program) {
         ParseOutcome::Continue(options) => options,
         ParseOutcome::Exit(code) => return code,
@@ -153,8 +167,16 @@ fn run(
         return 1;
     }
 
+    let tree = match secrets::scan() {
+        Ok(tree) => tree,
+        Err(err) => {
+            eprintln!("{err}");
+            return 1;
+        }
+    };
+
     if options.split {
-        return match split::run(request) {
+        return match split::run(request, &tree) {
             Ok(()) => 0,
             Err(err) => {
                 eprintln!("Commit split stopped: {err}");
@@ -213,7 +235,7 @@ fn run(
         return 0;
     }
 
-    if let Err(err) = create_commit(&message) {
+    if let Err(err) = secrets::check_tree(&tree).and_then(|_| create_commit(&message)) {
         println!("{err}");
         return 1;
     }
@@ -351,6 +373,10 @@ fn parse_go_bool(input: &str) -> Result<bool, &'static str> {
 
 fn print_usage(program: &str, out: &mut dyn Write) {
     let _ = writeln!(out, "Usage of {program}:");
+    let _ = writeln!(
+        out,
+        "  --check-secrets\tscan staged content locally and exit"
+    );
     let _ = writeln!(
         out,
         "  {program} setup\tchoose an AI provider\n  {program} provider [name]\tshow or change the saved provider"
@@ -503,7 +529,7 @@ fn get_short_git_status() -> Result<String, String> {
 
 fn get_truncated_diff(max: usize) -> Result<String, String> {
     let out = Command::new("git")
-        .args(["diff", "--cached"])
+        .args(["diff", "--cached", "--no-ext-diff", "--no-textconv"])
         .output()
         .map_err(|err| err.to_string())?;
 
@@ -511,7 +537,7 @@ fn get_truncated_diff(max: usize) -> Result<String, String> {
         return Err(format!("git command failed with status {}", out.status));
     }
 
-    let mut diff = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut diff = secrets::redact(&String::from_utf8_lossy(&out.stdout));
     if diff.len() > max {
         diff.truncate(diff.floor_char_boundary(max));
         diff.push_str("\n... (truncated)");
@@ -520,8 +546,8 @@ fn get_truncated_diff(max: usize) -> Result<String, String> {
 }
 
 fn build_git_context() -> Result<GitContext, String> {
-    let branch = get_branch_name()?;
-    let status = get_short_git_status()?;
+    let branch = secrets::redact(&get_branch_name()?);
+    let status = secrets::redact(&get_short_git_status()?);
     let diff = get_truncated_diff(8000)?;
 
     Ok(GitContext {
@@ -543,7 +569,7 @@ fn generate_commit_messages(ctx: &GitContext, count: usize) -> Result<Vec<String
 fn request_completion(prompt: &str) -> Result<String, String> {
     let provider = provider::current()?;
     let spinner = Spinner::start("Generating commit messages...");
-    let result = provider.generate(prompt);
+    let result = provider.generate(&secrets::redact(prompt));
     spinner.stop();
     result
 }
@@ -558,6 +584,9 @@ fn parse_commit_messages(content: &str, count: usize) -> Result<Vec<String>, Str
     messages.truncate(count);
     if messages.is_empty() || messages.iter().any(|m| m.trim().is_empty()) {
         return Err("Provider returned missing or blank commit messages".to_string());
+    }
+    for message in &messages {
+        secrets::check_message(message)?;
     }
     Ok(messages)
 }
