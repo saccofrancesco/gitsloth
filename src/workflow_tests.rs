@@ -92,11 +92,18 @@ fn child_cli() {
     }
     let mut args = vec!["gitsloth".to_string()];
     args.extend(serde_json::from_str::<Vec<String>>(&env::var("TEST_ARGS").unwrap()).unwrap());
-    let code = run(&args, |ctx, count| {
-        fs::write(".git/test-diff", &ctx.diff).unwrap();
-        fs::write(".git/test-branch", &ctx.branch).unwrap();
-        parse_commit_messages(&env::var("TEST_RESPONSE").unwrap(), count)
-    });
+    let code = run(
+        &args,
+        |ctx, count| {
+            fs::write(".git/test-diff", &ctx.diff).unwrap();
+            fs::write(".git/test-branch", &ctx.branch).unwrap();
+            parse_commit_messages(&env::var("TEST_RESPONSE").unwrap(), count)
+        },
+        |prompt| {
+            fs::write(".git/test-prompt", prompt).unwrap();
+            Ok(env::var("TEST_RESPONSE").unwrap())
+        },
+    );
     println!("workflow complete");
     std::process::exit(code);
 }
@@ -225,4 +232,141 @@ fn clipboard_mode_copies_without_committing_and_reports_errors() {
             .contains("Failed to copy")
     );
     assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), "new");
+}
+
+const PLAN: &str = r#"[
+ {"message":"feat(login): refresh page","files":[3,4]},
+ {"message":"fix(db): handle null values","files":[2]},
+ {"message":"docs: update guide","files":[1]}
+]"#;
+
+fn split_repo() -> Repo {
+    let repo = Repo::new();
+    repo.write("README.md", "guide");
+    repo.write("db.sql", "database");
+    repo.write("login page", "staged");
+    repo.write("login.test", "tests");
+    repo.git(&["add", "-A"]);
+    repo.write("login page", "private edit");
+    repo
+}
+
+#[test]
+fn split_groups_related_files_and_respects_partial_staging() {
+    let repo = split_repo();
+    let tree = repo.git(&["write-tree"]);
+    let out = repo.run(&["--split"], "y\n", PLAN, 0);
+    assert!(out.contains("Proposed commits (3)"));
+    assert_eq!(
+        repo.git(&["log", "--reverse", "--format=%s"]),
+        "feat(login): refresh page\nfix(db): handle null values\ndocs: update guide"
+    );
+    assert_eq!(
+        repo.git(&["ls-tree", "--name-only", "HEAD~2"]),
+        "login page\nlogin.test"
+    );
+    assert_eq!(
+        repo.git(&["diff", "--name-only", "HEAD~2", "HEAD~1"]),
+        "db.sql"
+    );
+    assert_eq!(
+        repo.git(&["diff", "--name-only", "HEAD~1", "HEAD"]),
+        "README.md"
+    );
+    assert_eq!(repo.git(&["rev-parse", "HEAD^{tree}"]), tree);
+    assert_eq!(repo.git(&["show", "HEAD:login page"]), "staged");
+    assert_eq!(repo.git(&["status", "--short"]), "M \"login page\"");
+    let prompt = fs::read_to_string(repo.0.path().join(".git/test-prompt")).unwrap();
+    assert!(!prompt.contains("private edit"));
+    assert!(prompt.contains("+database"));
+}
+
+#[test]
+fn split_rejects_bad_plans_and_cancellation_preserves_index() {
+    let repo = split_repo();
+    let tree = repo.git(&["write-tree"]);
+    for bad in [
+        "invalid",
+        "[]",
+        r#"[{"message":"fix: x","files":[1]}]"#,
+        r#"[{"message":"fix: x","files":[1,2,3,4,4]}]"#,
+        r#"[{"message":"fix: x","files":[1,2,3,4,5]}]"#,
+        r#"[{"message":"","files":[1,2,3,4]}]"#,
+    ] {
+        repo.run(&["-s"], "y\n", bad, 1);
+    }
+    assert!(repo.run(&["-s"], "n\n", PLAN, 0).contains("aborted"));
+    assert_eq!(repo.git(&["write-tree"]), tree);
+    assert!(repo.git(&["branch", "--list"]).is_empty());
+}
+
+#[test]
+fn split_incompatible_flags_fail_before_staging() {
+    let repo = Repo::new();
+    repo.write("new", "hello");
+    for flag in ["--generate=2", "-c", "-y"] {
+        repo.run(&["--split", "-a", flag], "", PLAN, 2);
+    }
+    assert_eq!(repo.git(&["status", "--short"]), "?? new");
+}
+
+#[test]
+fn split_keeps_rename_together_and_handles_deletion() {
+    let repo = Repo::new();
+    repo.write("old", "content");
+    repo.write("obsolete", "gone");
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "initial"]);
+    repo.git(&["mv", "old", "new"]);
+    repo.git(&["rm", "obsolete"]);
+    let plan =
+        r#"[{"message":"refactor: rename","files":[1]},{"message":"chore: clean up","files":[2]}]"#;
+    repo.run(&["--split"], "yes\n", plan, 0);
+    assert_eq!(
+        repo.git(&["ls-tree", "--name-only", "HEAD~1"]),
+        "new\nobsolete"
+    );
+    assert_eq!(repo.git(&["ls-tree", "--name-only", "HEAD"]), "new");
+    assert!(repo.git(&["status", "--short"]).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn split_hook_failure_keeps_remaining_work_staged() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = split_repo();
+    let hooks = repo.0.path().join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nif git rev-parse --verify -q HEAD >/dev/null; then exit 1; fi\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
+    repo.run(&["--split"], "y\n", PLAN, 1);
+    assert_eq!(
+        repo.git(&["log", "--format=%s"]),
+        "feat(login): refresh page"
+    );
+    assert_eq!(
+        repo.git(&["diff", "--cached", "--name-only"]),
+        "README.md\ndb.sql"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.0.path().join("login page")).unwrap(),
+        "private edit"
+    );
+}
+
+#[test]
+fn split_accepts_one_task_and_skips_empty_index() {
+    let repo = Repo::new();
+    repo.write("app", "hello");
+    repo.write("test", "hello");
+    assert!(repo.run(&["-s"], "", "invalid", 0).contains("No changes"));
+    let plan = r#"[{"message":"feat: add greeting","files":[1,2]}]"#;
+    repo.run(&["-s", "-a"], "yes\n", plan, 0);
+    assert_eq!(repo.git(&["log", "--format=%s"]), "feat: add greeting");
+    assert!(repo.git(&["status", "--short"]).is_empty());
 }
