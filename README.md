@@ -44,6 +44,7 @@ gitsloth reads your staged Git diff (plus branch name and status), asks your sel
 
 ## Key Features
 
+- Local secret detection before generation and redaction of sensitive diff context
 - AI-generated Conventional Commit messages
 - Multiple suggestions with interactive selection
 - Git context: branch, short status, staged diff
@@ -155,6 +156,41 @@ If its key is missing, generation stops without trying another provider.
 ./target/release/gitsloth -v
 ```
 
+### Secret detection and redaction
+
+GitSloth checks the full staged versions of added or changed files locally
+before generating messages. This includes changes beyond the AI diff limit.
+A likely credential blocks generation and committing, including with `-y`,
+`-c`, and `--split`. The warning identifies the file and credential type
+without printing the matched value. Remove the secret and stage the corrected
+file, or unstage it. With `-a`, files remain staged after a blocked run.
+
+GitSloth masks detected credentials in context such as deleted diff lines
+and branch names before sending a prompt. It also checks generated and
+edited messages. It never rewrites your files to remove credentials.
+
+Run a local check without AI, a provider key, or a commit.
+
+```bash
+gitsloth --check-secrets
+```
+
+The check exits with zero on success and a nonzero status on a finding or
+scan error. To cover ordinary `git commit` commands, add the following line
+to an executable [pre-commit hook](https://git-scm.com/docs/githooks#_pre_commit)
+with GitSloth on its PATH. Preserve any existing hook checks.
+
+```sh
+gitsloth --check-secrets || exit 1
+```
+
+GitSloth does not install hooks or intercept pushes. Local hooks can be
+bypassed. The scanner recognizes common API tokens, credential assignments,
+private key headers, bearer tokens and credentials in URLs. Pattern matching
+can miss secrets or flag harmless examples. The check does not inspect prior
+history, unpack archives, or scan inside submodules. If a credential was
+already exposed, [revoke or rotate it](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository).
+
 ### Review a message
 
 After generation or selection with `-g`, choose an action. Repeat as needed.
@@ -173,7 +209,7 @@ editor. Save and close to return to review. On Windows, with piped input, or
 if the editor fails, enter a replacement subject and keep the existing body.
 An empty edit keeps the draft.
 
-Each AI revision sends the current draft, including manual edits, and change
+Each AI revision sends the checked draft, including manual edits, and change
 context to your configured provider. A failed request keeps the previous draft.
 Use `-y` to skip review. With multiple alternatives you still select one.
 
@@ -220,6 +256,7 @@ one commit when all changes belong together.
 
 | Flag          | Shorthand | Description                                     |
 | ------------- | --------- | ----------------------------------------------- |
+| `--check-secrets` |         | Scan staged changes locally and exit            |
 | `--split`     | `-s`      | Review and create separate commits by task      |
 | `--generate`  | `-g`      | Number of commit messages to generate           |
 | `--all`       | `-a`      | Stage all changes before generating             |
