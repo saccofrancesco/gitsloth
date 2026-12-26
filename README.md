@@ -155,12 +155,46 @@ If its key is missing, generation stops without trying another provider.
 ./target/release/gitsloth -v
 ```
 
+### Smart commit splitting
+
+Run `gitsloth --split` (or `gitsloth -s`) to ask your selected provider to group
+staged changes by task. Review the proposed messages, order and files before
+approving the whole plan. For example, GitSloth might propose these commits.
+
+```text
+Proposed commits (3)
+1. feat(login): refresh the login page
+   M "src/login.tsx"
+   M "tests/login.test.tsx"
+2. fix(db): handle null values
+   M "src/database.ts"
+3. docs: update the setup guide
+   M "README.md"
+Create the commits shown above? (y/n):
+```
+
+Each staged file belongs to one commit. Detected renames stay together. For
+unrelated edits within one file, use `git add -p` to stage the intended hunks
+first. The provider receives staged paths and diff excerpts and may propose
+one commit when all changes belong together.
+
+- Press Enter or answer `n` to cancel. With `-a`, GitSloth stages everything
+  before planning and leaves those changes staged on cancellation.
+- GitSloth checks that every staged change appears exactly once. It uses
+  the staged versions, preserving any unstaged edits.
+- Commits run in order with normal Git hooks. If a hook rejects a commit,
+  earlier commits remain and the remaining changes stay staged. Check
+  `git status` and `git log` before retrying.
+- Split mode requires approval. It cannot be combined with `-y`, `-c`, or
+  `-g` values above one. Plain `gitsloth` still proposes a single message.
+
 ---
 
 ## Flags
 
 | Flag          | Shorthand | Description                                     |
 | ------------- | --------- | ----------------------------------------------- |
+| `--split`     | `-s`      | Review and create separate commits by task      |
 | `--generate`  | `-g`      | Number of commit messages to generate           |
 | `--all`       | `-a`      | Stage all changes before generating             |
 | `--clipboard` | `-c`      | Copy the selected message instead of committing |
