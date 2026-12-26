@@ -476,7 +476,8 @@ fn generate_commit_messages(ctx: &GitContext, count: usize) -> Result<Vec<String
     );
 
     let request_body = json!({
-        "model": "gpt-4o-mini",
+        "model": "gpt-6-luna",
+        "reasoning_effort": "low",
         "messages": [
             {
                 "role": "user",
