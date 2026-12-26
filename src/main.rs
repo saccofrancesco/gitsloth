@@ -1,4 +1,5 @@
 mod provider;
+mod split;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -16,6 +17,7 @@ struct CliOptions {
     clipboard: bool,
     generate: i32,
     yes: bool,
+    split: bool,
 }
 
 #[derive(Debug)]
@@ -93,12 +95,14 @@ fn main() {
     std::process::exit(run(
         &env::args().collect::<Vec<_>>(),
         generate_commit_messages,
+        request_completion,
     ));
 }
 
 fn run(
     args: &[String],
     generate: impl FnOnce(&GitContext, usize) -> Result<Vec<String>, String>,
+    plan: impl FnOnce(&str) -> Result<String, String>,
 ) -> i32 {
     let program = args.first().map_or("gitsloth", String::as_str);
 
@@ -122,8 +126,22 @@ fn run(
         return 1;
     }
 
+    if options.split && (options.generate != 1 || options.clipboard || options.yes) {
+        eprintln!(
+            "--split requires interactive approval and cannot be used with -y, -c or multiple alternatives"
+        );
+        return 2;
+    }
+
     if !is_git_repo_here() {
         println!("Not inside a Git repository (.git not found here)");
+        return 1;
+    }
+
+    if options.split
+        && let Err(err) = split::check_state()
+    {
+        eprintln!("{err}");
         return 1;
     }
 
@@ -132,6 +150,16 @@ fn run(
     {
         println!("Failed to stage changes: {err}");
         return 1;
+    }
+
+    if options.split {
+        return match split::run(plan) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("Commit split stopped: {err}");
+                1
+            }
+        };
     }
 
     let ctx = match build_git_context() {
@@ -188,6 +216,7 @@ fn parse_flags(args: &[String], program: &str) -> ParseOutcome {
         clipboard: false,
         generate: 1,
         yes: false,
+        split: false,
     };
 
     let mut i = 0usize;
@@ -226,6 +255,7 @@ fn parse_flags(args: &[String], program: &str) -> ParseOutcome {
         };
 
         match name {
+            "s" | "split" if inline_value.is_none() => options.split = true,
             "a" | "all" => {
                 let value = inline_value.as_deref().unwrap_or("true");
                 match parse_go_bool(value) {
@@ -313,6 +343,10 @@ fn print_usage(program: &str, out: &mut dyn Write) {
     let _ = writeln!(
         out,
         "  {program} setup\tchoose an AI provider\n  {program} provider [name]\tshow or change the saved provider"
+    );
+    let _ = writeln!(
+        out,
+        "  -s, --split\tpropose and review separate commits by task"
     );
     let _ = writeln!(out, "  -a\tshorthand for --all");
     let _ = writeln!(out, "  -all");
@@ -487,16 +521,20 @@ fn build_git_context() -> Result<GitContext, String> {
 }
 
 fn generate_commit_messages(ctx: &GitContext, count: usize) -> Result<Vec<String>, String> {
-    let provider = provider::current()?;
     let prompt = format!(
         "\n{}\n\nBranch:\n{}\n\nStatus:\n{}\n\nDiff:\n{}\n\nReturn exactly {} alternative commit message(s) as a JSON array of strings. Each must summarize the entire staged diff as one commit.",
         CONVENTIONAL_COMMIT_RULES, ctx.branch, ctx.status, ctx.diff, count
     );
 
+    parse_commit_messages(&request_completion(&prompt)?, count)
+}
+
+fn request_completion(prompt: &str) -> Result<String, String> {
+    let provider = provider::current()?;
     let spinner = Spinner::start("Generating commit messages...");
-    let result = provider.generate(&prompt);
+    let result = provider.generate(prompt);
     spinner.stop();
-    parse_commit_messages(&result?, count)
+    result
 }
 
 fn parse_commit_messages(content: &str, count: usize) -> Result<Vec<String>, String> {
@@ -540,7 +578,11 @@ fn select_message(messages: &[String]) -> Option<String> {
 
 fn ask_for_confirmation(message: &str) -> bool {
     println!("Proposed message:\n {message}");
-    print!("Confirm? (y/n): ");
+    confirm("Confirm?")
+}
+
+fn confirm(question: &str) -> bool {
+    print!("{question} (y/n): ");
     let _ = io::stdout().flush();
 
     let mut input = String::new();
