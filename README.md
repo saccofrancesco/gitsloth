@@ -9,7 +9,7 @@
 </p>
 
 <h4 align="center">
-A lightweight Rust CLI that generates clean, Conventional Commit messages from your staged Git changes using OpenAI.
+A lightweight Rust CLI that generates clean, Conventional Commit messages from your staged Git changes using OpenAI, Claude, Gemini, or Groq.
 </h4>
 
 <p align="center">
@@ -30,7 +30,7 @@ A lightweight Rust CLI that generates clean, Conventional Commit messages from y
 
 ## TL;DR
 
-gitsloth reads your staged Git diff (plus branch name and status), asks OpenAI for one or more Conventional Commit messages, lets you select one, then commits it (or copies it to your clipboard).
+gitsloth reads your staged Git diff (plus branch name and status), asks your selected provider for one or more Conventional Commit messages, lets you select one, then commits it (or copies it to your clipboard).
 
 ---
 
@@ -107,9 +107,31 @@ Binary path:
 
 ### Setup
 
+Run `gitsloth setup` from any directory to choose a provider by number or name.
+If you built from source, use `./target/release/gitsloth` in place of `gitsloth`.
+OpenAI remains the default until you choose another provider.
+
+| Provider | Model | Environment variable |
+| --- | --- | --- |
+| `openai` | `gpt-6-luna` (low reasoning) | `OPENAI_API_KEY` |
+| `claude` | `claude-haiku-5-5` | `ANTHROPIC_API_KEY` |
+| `gemini` | `gemini-helium` | `GEMINI_API_KEY` |
+| `groq` | `openai/gpt-oss-20b` | `GROQ_API_KEY` |
+
+Set the corresponding key in your shell before generating messages. You can
+keep several keys configured and switch at any time.
+
 ```bash
-export OPENAI_API_KEY=your_api_key_here
+export ANTHROPIC_API_KEY=your_api_key_here
+gitsloth provider claude   # Save Claude as the default across repositories
+gitsloth provider          # Show the active provider and model
+gitsloth provider openai   # Switch back to OpenAI
 ```
+
+GitSloth stores only the provider name in `$XDG_CONFIG_HOME/gitsloth/provider`
+(default `~/.config/gitsloth/provider`). Setup makes no API calls. Generating
+messages sends your staged diff, branch and Git status to the selected provider.
+If its key is missing, generation stops without trying another provider.
 
 ### Usage
 
