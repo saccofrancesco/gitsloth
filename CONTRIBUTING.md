@@ -21,3 +21,17 @@ Hi! Thanks for your interest in contributing. This is a personal project current
 * I may or may not merge external contributions depending on alignment with the project's goals or vision.
 
 Thanks again!
+
+### Running tests
+
+With stable Rust and Git installed, run `cargo test --locked` from the repository root.
+Tests use temporary repositories, isolated settings and simulated AI responses.
+No API keys are needed. GitHub Actions runs the suite on Linux, macOS and Windows.
+
+- Add CLI and provider configuration cases to `tests/cli.rs`.
+- Add staging, confirmation, selection and commit scenarios to `src/workflow_tests.rs`.
+  The ignored `child_cli` helper runs in a subprocess for each scenario.
+  Clipboard tests use a fake command on Unix.
+- Keep request and response fixtures alongside the provider tests in `src/provider.rs`.
+
+For a focused run, use a test name fragment such as `cargo test --locked large_unicode`.
