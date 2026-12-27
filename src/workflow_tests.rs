@@ -108,26 +108,17 @@ fn child_cli() {
     args.extend(serde_json::from_str::<Vec<String>>(&env::var("TEST_ARGS").unwrap()).unwrap());
     let response = env::var("TEST_RESPONSE").unwrap();
     let mut replies = response.split('\x1e');
-    let initial = replies.next().unwrap();
-    let mut first_split = args.iter().any(|a| a == "--split" || a == "-s");
-    let code = run(
-        &args,
-        |ctx, count| {
-            fs::write(".git/test-diff", &ctx.diff).unwrap();
-            fs::write(".git/test-branch", &ctx.branch).unwrap();
-            parse_commit_messages(initial, count)
-        },
-        |prompt| {
-            fs::write(".git/test-prompt", prompt).unwrap();
-            if std::mem::take(&mut first_split) {
-                return Ok(initial.to_owned());
-            }
-            Ok(replies
-                .next()
-                .expect("unexpected revision request")
-                .to_owned())
-        },
-    );
+    let mut first = true;
+    let code = run(&args, |prompt| {
+        if std::mem::take(&mut first) {
+            fs::write(".git/test-initial", prompt).unwrap();
+        }
+        fs::write(".git/test-prompt", prompt).unwrap();
+        Ok(replies
+            .next()
+            .expect("unexpected provider request")
+            .to_owned())
+    });
     println!("workflow complete");
     std::process::exit(code);
 }
@@ -139,7 +130,7 @@ fn unstaged_changes_skip_generation_even_before_first_commit() {
     let repo = Repo::new();
     repo.write("new", "hello");
     assert!(repo.run(&[], "", "invalid", 0).contains("No changes"));
-    assert!(!repo.0.path().join(".git/test-diff").exists());
+    assert!(!repo.0.path().join(".git/test-initial").exists());
     assert_eq!(repo.git(&["status", "--short"]), "?? new");
 }
 
@@ -155,13 +146,14 @@ fn single_message_confirms_and_commits_only_staged_changes() {
     assert_eq!(repo.git(&["log", "-1", "--format=%s"]), "feat: first");
     assert_eq!(repo.git(&["status", "--short"]), "?? other");
     assert!(
-        !fs::read_to_string(repo.0.path().join(".git/test-diff"))
+        !fs::read_to_string(repo.0.path().join(".git/test-initial"))
             .unwrap()
             .contains("private text")
     );
-    assert_eq!(
-        fs::read_to_string(repo.0.path().join(".git/test-branch")).unwrap(),
-        "main"
+    assert!(
+        fs::read_to_string(repo.0.path().join(".git/test-initial"))
+            .unwrap()
+            .contains("Branch:\nmain\n")
     );
 }
 
@@ -175,8 +167,8 @@ fn large_unicode_diff_is_truncated_without_opening_picker() {
     repo.write("large", &format!("{}🦥more", "x".repeat(padding)));
     let out = repo.run(&["--all", "--yes", "-g", "1"], "", TWO, 0);
     assert!(!out.contains("Confirm?") && !out.contains("Select ("));
-    let sent = fs::read_to_string(repo.0.path().join(".git/test-diff")).unwrap();
-    assert!(sent.ends_with("... (truncated)"));
+    let sent = fs::read_to_string(repo.0.path().join(".git/test-initial")).unwrap();
+    assert!(sent.contains("... (truncated)"));
     assert_eq!(repo.git(&["log", "-1", "--format=%s"]), "feat: first");
 }
 
@@ -455,9 +447,11 @@ fn revision_never_implicitly_approves_a_commit() {
     for input in ["r\nn\n", "r\n", "e\n", "e\nfix: manual\nn\n"] {
         repo.run(&["-a"], input, &format!("{TWO}\x1e{TWO}"), 0);
         assert!(repo.git(&["branch", "--list"]).is_empty());
+        if input.starts_with('r') {
+            let prompt = fs::read_to_string(repo.0.path().join(".git/test-prompt")).unwrap();
+            assert!(prompt.contains("different suggestion"));
+        }
     }
-    let prompt = fs::read_to_string(repo.0.path().join(".git/test-prompt")).unwrap();
-    assert!(prompt.contains("different suggestion"));
     repo.run(&["-g", "2", "-y"], "2\n", TWO, 0);
     assert_eq!(repo.git(&["log", "--format=%s"]), "fix: second");
 }
@@ -502,7 +496,7 @@ fn secrets_block_every_mode_without_calling_provider_or_printing_values() {
         let (out, err) = repo.run_captured(args, "y\n", TWO, 1);
         assert!(err.contains("config") && err.contains("[REDACTED]"));
         assert!(!err.contains(&key) && !out.contains(&key));
-        assert!(!repo.0.path().join(".git/test-diff").exists());
+        assert!(!repo.0.path().join(".git/test-initial").exists());
         assert!(!repo.0.path().join(".git/test-prompt").exists());
     }
     assert!(repo.git(&["branch", "--list"]).is_empty());
@@ -520,7 +514,7 @@ fn local_scan_checks_staged_blob_even_when_git_hides_diff() {
     repo.git(&["add", "config"]);
     repo.write("config", &fake_key());
     repo.run(&["--check-secrets"], "", "", 0);
-    assert!(!repo.0.path().join(".git/test-diff").exists());
+    assert!(!repo.0.path().join(".git/test-initial").exists());
 }
 
 #[test]
@@ -531,15 +525,15 @@ fn removing_a_secret_redacts_old_lines_in_normal_and_split_prompts() {
     repo.git(&["add", "config"]);
     repo.git(&["commit", "-m", "fixture"]);
     repo.write("config", "read from environment");
-    repo.run(&["-a"], "n\n", TWO, 0);
-    repo.run(
-        &["-s"],
-        "n\n",
-        r#"[{"message":"fix: remove credential","files":[1]}]"#,
-        0,
-    );
-    for file in [".git/test-diff", ".git/test-prompt"] {
-        let text = fs::read_to_string(repo.0.path().join(file)).unwrap();
+    for (args, reply) in [
+        ("-a", TWO),
+        (
+            "-s",
+            r#"[{"message":"fix: remove credential","files":[1]}]"#,
+        ),
+    ] {
+        repo.run(&[args], "n\n", reply, 0);
+        let text = fs::read_to_string(repo.0.path().join(".git/test-initial")).unwrap();
         assert!(!text.contains(&key));
         assert!(text.contains("[REDACTED]"));
     }
@@ -574,9 +568,68 @@ fn branch_and_untracked_paths_are_masked_in_context() {
     repo.git(&["add", "app"]);
     repo.write(&key, "untracked");
     repo.run(&[], "r\nn\n", &format!("{TWO}\x1e{TWO}"), 0);
-    for name in [".git/test-prompt", ".git/test-branch"] {
+    for name in [".git/test-prompt", ".git/test-initial"] {
         let text = fs::read_to_string(repo.0.path().join(name)).unwrap();
         assert!(!text.contains(&key));
         assert!(text.contains("[REDACTED]"));
     }
+}
+
+#[test]
+fn note_reaches_alternatives_and_revisions_for_one_run_only() {
+    let repo = Repo::new();
+    repo.write("login", "fix");
+    let note = "This fixes a bug affecting Safari users";
+    repo.run(
+        &["-a", "--note", note, "-g", "2"],
+        "1\nr\nn\n",
+        &format!("{TWO}\x1e{TWO}"),
+        0,
+    );
+    for name in [".git/test-initial", ".git/test-prompt"] {
+        let text = fs::read_to_string(repo.0.path().join(name)).unwrap();
+        assert_eq!(text.matches(note).count(), 1);
+        assert!(text.contains("+fix"));
+    }
+    repo.run(&["-y"], "", TWO, 0);
+    let next = fs::read_to_string(repo.0.path().join(".git/test-initial")).unwrap();
+    assert!(!next.contains(note));
+    assert_eq!(repo.git(&["log", "--format=%B"]), "feat: first");
+}
+
+#[test]
+fn note_applies_to_split_plan_and_scoped_revision() {
+    let repo = split_repo();
+    repo.run(
+        &["-s", "-n=Safari login regression"],
+        "1\ns\ny\nn\n",
+        &format!("{PLAN}\x1e{TWO}"),
+        0,
+    );
+    for name in [".git/test-initial", ".git/test-prompt"] {
+        let text = fs::read_to_string(repo.0.path().join(name)).unwrap();
+        assert!(text.contains("Safari login regression") && text.contains("+staged"));
+        if name.ends_with("prompt") {
+            assert!(!text.contains("+database"));
+        }
+    }
+}
+
+#[test]
+fn invalid_notes_fail_before_staging_or_requesting() {
+    let repo = Repo::new();
+    repo.write("login", "fix");
+    for args in [
+        vec!["-a", "-n"],
+        vec!["-a", "--note", "  "],
+        vec!["-a", "--note", "-y"],
+        vec!["-a", "-n", "one", "--note=two"],
+    ] {
+        repo.run(&args, "", TWO, 2);
+    }
+    let key = fake_key();
+    let (out, err) = repo.run_captured(&["-a", "--instructions", &key], "", TWO, 1);
+    assert!(err.contains("REDACTED") && !err.contains(&key) && !out.contains(&key));
+    assert_eq!(repo.git(&["status", "--short"]), "?? login");
+    assert!(!repo.0.path().join(".git/test-initial").exists());
 }
