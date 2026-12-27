@@ -156,6 +156,23 @@ If its key is missing, generation stops without trying another provider.
 ./target/release/gitsloth -v
 ```
 
+### Custom commit instructions
+
+Use `-n` or `--note` (also `--instructions`) to explain why a change matters
+or suggest wording when the diff alone is unclear.
+
+```bash
+gitsloth --note "This fixes a bug affecting Safari users"
+gitsloth -g 3 -n "Mention the Safari login issue and keep the subject short"
+gitsloth --split --note "The login change fixes a Safari regression"
+```
+
+GitSloth sends the note to your selected provider for this run, including
+revisions. In split mode, the AI is asked to use the note only for relevant
+commits. GitSloth does not save the note in settings or append it to the
+commit automatically. Keep sensitive information out of command arguments,
+which may be recorded in shell history.
+
 ### Secret detection and redaction
 
 GitSloth checks the full staged versions of added or changed files locally
@@ -256,6 +273,7 @@ one commit when all changes belong together.
 
 | Flag          | Shorthand | Description                                     |
 | ------------- | --------- | ----------------------------------------------- |
+| `--note <text>` | `-n` | Give the AI context for this run |
 | `--check-secrets` |         | Scan staged changes locally and exit            |
 | `--split`     | `-s`      | Review and create separate commits by task      |
 | `--generate`  | `-g`      | Number of commit messages to generate           |
