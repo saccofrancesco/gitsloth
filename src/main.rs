@@ -13,13 +13,14 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct CliOptions {
     all: bool,
     clipboard: bool,
     generate: i32,
     yes: bool,
     split: bool,
+    note: Option<String>,
 }
 
 #[derive(Debug)]
@@ -94,18 +95,10 @@ const APP_NAME: &str = env!("CARGO_PKG_NAME");
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() {
-    std::process::exit(run(
-        &env::args().collect::<Vec<_>>(),
-        generate_commit_messages,
-        request_completion,
-    ));
+    std::process::exit(run(&env::args().collect::<Vec<_>>(), request_completion));
 }
 
-fn run(
-    args: &[String],
-    generate: impl FnOnce(&GitContext, usize) -> Result<Vec<String>, String>,
-    request: impl FnMut(&str) -> Result<String, String>,
-) -> i32 {
+fn run(args: &[String], mut complete: impl FnMut(&str) -> Result<String, String>) -> i32 {
     let program = args.first().map_or("gitsloth", String::as_str);
 
     if matches!(args.get(1).map(String::as_str), Some("setup" | "provider")) {
@@ -175,6 +168,15 @@ fn run(
         }
     };
 
+    // Use the same developer context for every request in this invocation.
+    let mut request = |prompt: &str| match &options.note {
+        None => complete(prompt),
+        Some(note) => complete(&format!(
+            "Developer note: {}\nUse this context only for relevant changes. Preserve the requested response format and commit rules. Do not copy the note verbatim unless appropriate.\n\n{prompt}",
+            serde_json::Value::String(note.clone())
+        )),
+    };
+
     if options.split {
         return match split::run(request, &tree) {
             Ok(()) => 0,
@@ -198,7 +200,7 @@ fn run(
         return 0;
     }
 
-    let messages = match generate(&ctx, options.generate as usize) {
+    let messages = match generate_commit_messages(&ctx, options.generate as usize, &mut request) {
         Ok(messages) => messages,
         Err(err) => {
             println!("Failed to generate commit messages: {err}");
@@ -250,6 +252,7 @@ fn parse_flags(args: &[String], program: &str) -> ParseOutcome {
         generate: 1,
         yes: false,
         split: false,
+        note: None,
     };
 
     let mut i = 0usize;
@@ -288,6 +291,27 @@ fn parse_flags(args: &[String], program: &str) -> ParseOutcome {
         };
 
         match name {
+            "n" | "note" | "instructions" => {
+                let value = inline_value.or_else(|| {
+                    i += 1;
+                    args.get(i).filter(|v| !v.starts_with('-')).cloned()
+                });
+                let Some(note) = value.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                    eprintln!("Pass a nonempty note with --note \"context\".");
+                    return ParseOutcome::Exit(2);
+                };
+                if options.note.is_some() {
+                    eprintln!("Provide one --note per invocation.");
+                    return ParseOutcome::Exit(2);
+                }
+                if secrets::check_message(note).is_err() {
+                    eprintln!(
+                        "Possible secret in developer note [REDACTED]. Remove it before continuing."
+                    );
+                    return ParseOutcome::Exit(1);
+                }
+                options.note = Some(note.to_owned());
+            }
             "s" | "split" if inline_value.is_none() => options.split = true,
             "a" | "all" => {
                 let value = inline_value.as_deref().unwrap_or("true");
@@ -373,6 +397,10 @@ fn parse_go_bool(input: &str) -> Result<bool, &'static str> {
 
 fn print_usage(program: &str, out: &mut dyn Write) {
     let _ = writeln!(out, "Usage of {program}:");
+    let _ = writeln!(
+        out,
+        "  -n, --note <text>\tadd developer context for this run (alias --instructions)"
+    );
     let _ = writeln!(
         out,
         "  --check-secrets\tscan staged content locally and exit"
@@ -557,13 +585,17 @@ fn build_git_context() -> Result<GitContext, String> {
     })
 }
 
-fn generate_commit_messages(ctx: &GitContext, count: usize) -> Result<Vec<String>, String> {
+fn generate_commit_messages(
+    ctx: &GitContext,
+    count: usize,
+    request: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<Vec<String>, String> {
     let prompt = format!(
         "\n{}\n\nBranch:\n{}\n\nStatus:\n{}\n\nDiff:\n{}\n\nReturn exactly {} alternative commit message(s) as a JSON array of strings. Each must summarize the entire staged diff as one commit.",
         CONVENTIONAL_COMMIT_RULES, ctx.branch, ctx.status, ctx.diff, count
     );
 
-    parse_commit_messages(&request_completion(&prompt)?, count)
+    parse_commit_messages(&request(&prompt)?, count)
 }
 
 fn request_completion(prompt: &str) -> Result<String, String> {
