@@ -73,7 +73,7 @@ Optional overrides:
 
 ```bash
 # Install a specific tag
-GITSLOTH_VERSION=v1.4.7 curl -fsSL https://raw.githubusercontent.com/saccofrancesco/gitsloth/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/saccofrancesco/gitsloth/main/install.sh | GITSLOTH_VERSION=v2.0.0 sh
 
 # Install to a custom directory
 GITSLOTH_INSTALL_DIR="$HOME/bin" curl -fsSL https://raw.githubusercontent.com/saccofrancesco/gitsloth/main/install.sh | sh
